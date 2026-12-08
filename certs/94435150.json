@@ -1,0 +1,21 @@
+{
+  "id": "94435150",
+  "user": "Galaxy-sc",
+  "tier": "Gold",
+  "score": "0.077430",
+  "last_issued": 1796739634,
+  "stats": {
+    "first_commit_date": "2025-12-30",
+    "merged_commits": "124",
+    "project_count": "4",
+    "lines_added": "17548",
+    "lines_removed": "7859",
+    "repositories": [
+      "OWASP/Robotics-Security-Testing-Guide",
+      "OWASP/mastg",
+      "OWASP/OWASP-CRT",
+      "OWASP/wstg"
+    ]
+  },
+  "name_hash": "liWvTxBghLRBl1Z4ia7riSmvFGrNyFYQH6p8y2N2-fs"
+}
