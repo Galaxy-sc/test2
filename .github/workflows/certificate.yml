@@ -31,7 +31,7 @@ jobs:
       - name: Resolve user id of Galaxy-sc
         id: who
         env:
-          GH_TOKEN: ${{ secrets.DEBUG_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           echo "id=$(gh api users/Galaxy-sc --jq .id)" >> "$GITHUB_OUTPUT"
 
@@ -41,7 +41,7 @@ jobs:
           USER_ID: ${{ steps.who.outputs.id }}
           REAL_NAME_INPUT: ${{ inputs.full_name }}
           COMPARE: ${{ inputs.compare }}
-          GH_TOKEN: ${{ secrets.DEBUG_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           import urllib.request, urllib.parse, json, os, sys, re, time, math
           import concurrent.futures
@@ -175,7 +175,7 @@ jobs:
 
               phase("Phase 0: identity")
               try:
-                  viewer_req = urllib.request.Request('https://api.github.com/user', headers=headers)
+                  viewer_req = urllib.request.Request('https://api.github.com/users/Galaxy-sc', headers=headers)
                   with urllib.request.urlopen(viewer_req) as response:
                       viewer = json.loads(response.read().decode())
               except Exception as e:
