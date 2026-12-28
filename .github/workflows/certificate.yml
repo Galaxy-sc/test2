@@ -10,7 +10,7 @@ on:
       compare:
         description: "Compare merged queries with current ones"
         type: boolean
-        default: true
+        default: false
 
 jobs:
   debug-scan:
