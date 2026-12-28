@@ -18,11 +18,8 @@ jobs:
     steps:
       - name: Checkout Main Repository
         uses: actions/checkout@v7
-
-      - name: Setup Python
-        uses: actions/setup-python@v7
         with:
-          python-version: '3.10'
+          sparse-checkout: config
 
       - name: Resolve user id of Galaxy-sc
         id: who
