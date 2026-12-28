@@ -7,10 +7,6 @@ on:
         description: "Full name (optional)"
         required: false
         default: ""
-      compare:
-        description: "Compare merged queries with current ones"
-        type: boolean
-        default: true
 
 jobs:
   debug-scan:
@@ -40,7 +36,6 @@ jobs:
           USER_INPUT: Galaxy-sc
           USER_ID: ${{ steps.who.outputs.id }}
           REAL_NAME_INPUT: ${{ inputs.full_name }}
-          COMPARE: ${{ inputs.compare }}
           GH_TOKEN: ${{ github.token }}
         run: |
           import urllib.request, urllib.parse, json, os, sys, re, time, math
@@ -89,9 +84,11 @@ jobs:
               EXTERNAL_ORGS = [o["owner"] for o in _ext.get("orgs", []) if o.get("owner")]
               EXTERNAL_REPOS = [r["repo"] for r in _ext.get("repos", []) if "/" in r.get("repo", "")]
           except FileNotFoundError:
-              pass
+              print("::error::Required config/external-repos.json is missing; refusing to scan only a subset of OWASP projects.", flush=True)
+              sys.exit(1)
           except Exception as e:
-              print(f"::warning::Could not load config/external-repos.json, using core orgs only: {e}")
+              print(f"::error::Could not load config/external-repos.json; refusing a partial project inventory: {e}", flush=True)
+              sys.exit(1)
 
           TRACKED_ORG_SET = ORG_SET | {o.upper() for o in EXTERNAL_ORGS}
           TRACKED_REPO_SET = {r.upper() for r in EXTERNAL_REPOS}
@@ -110,10 +107,13 @@ jobs:
           cert_path = f"db_branch/certs/{user_id}.json"
           attempt_path = f"db_branch/attempts/{user_id}.json"
 
+          class ScanAbort(RuntimeError):
+              pass
+
           def abort_with_error(msg, apply_limit=False):
               problem(f"ABORT: {msg}")
               print(f"::error::{msg}", flush=True)
-              sys.exit(1)
+              raise ScanAbort(msg)
 
           try:
               last_time = 0
@@ -153,7 +153,7 @@ jobs:
                       try:
                           STATS['graphql_requests'] += 1
                           t = time.time()
-                          with urllib.request.urlopen(req) as response:
+                          with urllib.request.urlopen(req, timeout=30) as response:
                               result = json.loads(response.read().decode())
                               log(f"GraphQL {time.time()-t:.2f}s remaining={response.headers.get('X-RateLimit-Remaining')}")
                               if 'errors' in result:
@@ -165,18 +165,23 @@ jobs:
                                           continue
                                   abort_with_error(f"GraphQL Error: {err_str}")
                               return result
+                      except ScanAbort:
+                          raise
                       except urllib.error.HTTPError as e:
                           if e.code in [500, 502, 503, 504] and attempt < max_retries - 1:
                               time.sleep(2 ** (attempt + 1))
                               continue
                           abort_with_error(f"GraphQL Connection Error: HTTP {e.code}")
                       except Exception as e:
+                          if attempt < max_retries - 1:
+                              time.sleep(2 ** (attempt + 1))
+                              continue
                           abort_with_error(f"GraphQL Connection Error: {e}")
 
               phase("Phase 0: identity")
               try:
                   viewer_req = urllib.request.Request('https://api.github.com/users/Galaxy-sc', headers=headers)
-                  with urllib.request.urlopen(viewer_req) as response:
+                  with urllib.request.urlopen(viewer_req, timeout=30) as response:
                       viewer = json.loads(response.read().decode())
               except Exception as e:
                   abort_with_error(f"Authenticated GitHub user could not be resolved: {e}")
@@ -199,11 +204,6 @@ jobs:
               target_repos_dict = {}
               commits_to_fetch = set()
 
-              # Pre-populate trusted emails cache
-              verified_emails_cache = {
-                  f"{user_id}+{user.lower()}@users.noreply.github.com": True
-              }
-
               # ==========================================
               # Phase 1: Deep REST Search (Threaded)
               # ==========================================
@@ -211,8 +211,8 @@ jobs:
               search_headers = headers.copy()
               search_headers['Accept'] = 'application/vnd.github+json'
 
-              # Search API calls (commits and users) share a 30 req/min budget.
-              # On a rate limit, wait as long as GitHub asks instead of guessing.
+              # Commit search has a 30 req/min budget. Email-to-user searches were
+              # removed because they do not prove ownership of an email address.
               SEARCH_MAX_RETRIES = 5
 
               def rate_limit_wait(err, attempt):
@@ -245,35 +245,44 @@ jobs:
                   local_repos = {}
                   page = 1
                   rate_limit_retries = 0
-                  while page < 5:
+                  total = None
+                  fetched = 0
+
+                  while page <= 10:  # GitHub Search API exposes at most 1,000 results/query.
                       encoded_query = urllib.parse.quote(q_str)
                       search_url = f"https://api.github.com/search/commits?q={encoded_query}&per_page=100&page={page}"
                       req = urllib.request.Request(search_url, headers=search_headers)
                       try:
                           STATS['search_requests'] += 1
                           t = time.time()
-                          with urllib.request.urlopen(req) as response:
+                          with urllib.request.urlopen(req, timeout=30) as response:
                               result = json.loads(response.read().decode())
                               items = result.get('items', [])
                               total = result.get('total_count', 0)
+                              fetched += len(items)
                               log(f"search p{page} {time.time()-t:.2f}s total={total} items={len(items)} "
                                   f"remaining={response.headers.get('X-RateLimit-Remaining')} q=[{q_str}]")
+
                               if result.get('incomplete_results'):
-                                  problem(f"incomplete_results=true (GitHub timed out) q=[{q_str}]")
-                              if page == 1 and total > 400:
-                                  problem(f"total_count={total} > 400, results will be truncated q=[{q_str}]")
+                                  raise ScanAbort(f"GitHub returned incomplete_results=true; refusing partial scan. q=[{q_str}]")
+                              if total > 1000:
+                                  raise ScanAbort(
+                                      f"Search query exceeds GitHub's 1,000-result cap ({total}). "
+                                      f"Query must be partitioned before issuing a certificate. q=[{q_str}]"
+                                  )
+
                               for item in items:
                                   sha = item['sha']
                                   repo_full = item['repository']['full_name']
-                                  owner, repo_name = repo_full.split('/')
+                                  owner, repo_name = repo_full.split('/', 1)
                                   if is_tracked(repo_full):
                                       local_commits.add((owner, repo_name, sha))
                                       local_repos[repo_full] = {"owner": owner, "name": repo_name}
+
                               if len(items) < 100:
                                   break
                               page += 1
                       except urllib.error.HTTPError as e:
-                          # Retry the same page on rate limiting instead of skipping it.
                           if e.code in [403, 429] and rate_limit_retries < SEARCH_MAX_RETRIES:
                               rate_limit_retries += 1
                               wait = rate_limit_wait(e, rate_limit_retries)
@@ -282,17 +291,24 @@ jobs:
                               log(f"RATE LIMIT HTTP {e.code}: sleep {wait:.0f}s (retry {rate_limit_retries}) q=[{q_str}]")
                               time.sleep(wait)
                               continue
-                          problem(f"search DROPPED HTTP {e.code} p{page} q=[{q_str}] body={e.read().decode(errors='replace')[:300]}")
-                          break
+                          body = e.read().decode(errors='replace')[:300]
+                          raise ScanAbort(f"Search API failed HTTP {e.code} p{page}; refusing partial scan. body={body} q=[{q_str}]")
+                      except ScanAbort:
+                          raise
                       except Exception as e:
-                          problem(f"search DROPPED {type(e).__name__}: {e} q=[{q_str}]")
-                          break
+                          raise ScanAbort(f"Search API request failed ({type(e).__name__}: {e}); refusing partial scan. q=[{q_str}]")
+
+                  if total is not None and fetched < total:
+                      raise ScanAbort(
+                          f"Only fetched {fetched}/{total} search results; refusing partial scan. q=[{q_str}]"
+                      )
+
                   QUERY_RESULTS[q_str] = set(local_commits)
-                  log(f"query done: {len(local_commits)} tracked commits q=[{q_str}]")
+                  log(f"query done: {len(local_commits)} tracked commits ({fetched} API results) q=[{q_str}]")
                   return local_commits, local_repos
 
               log(f"{len(queries_to_run)} queries to run")
-              with concurrent.futures.ThreadPoolExecutor(max_workers=6) as executor:
+              with concurrent.futures.ThreadPoolExecutor(max_workers=4) as executor:
                   futures = [executor.submit(search_rest_query, q) for q in queries_to_run]
                   for f in concurrent.futures.as_completed(futures):
                       c, r = f.result()
@@ -316,23 +332,36 @@ jobs:
                   graph_query = f"query($authorId: ID!) {{ node(id: $authorId) {{ ... on User {{ {' '.join(query_parts)} }} }} }}"
                   try:
                       graph_res = run_graphql(graph_query, {"authorId": graphql_author_id})
-                      user_data = graph_res.get('data', {}).get('node', {})
+                      user_data = graph_res.get('data', {}).get('node')
+                      if not isinstance(user_data, dict):
+                          raise ScanAbort("GitHub returned no contribution data for the verified account")
                       for y in chunk:
-                          collection = user_data.get(f'y{y}', {})
-                          for contrib in collection.get('commitContributionsByRepository', []):
+                          collection = user_data.get(f'y{y}')
+                          if not isinstance(collection, dict):
+                              raise ScanAbort(f"GitHub returned incomplete contribution data for year {y}")
+                          contribution_repos = collection.get('commitContributionsByRepository', [])
+                          if len(contribution_repos) >= 100:
+                              raise ScanAbort(
+                                  f"GitHub returned the 100-repository cap for year {y}; "
+                                  "the repository list may be truncated, so the scan is stopped."
+                              )
+                          for contrib in contribution_repos:
                               repo_node = contrib.get('repository')
-                              if repo_node and is_tracked(repo_node['nameWithOwner']):
+                              if repo_node is None:
+                                  raise ScanAbort(f"A contribution repository could not be resolved for year {y}")
+                              if is_tracked(repo_node['nameWithOwner']):
                                   target_repos_dict[repo_node['nameWithOwner']] = {
                                       "owner": repo_node['owner']['login'], 
                                       "name": repo_node['name']
                                   }
-                  except BaseException as e:
-                      problem(f"Phase 2 years {chunk} LOST: {type(e).__name__}: {e}")
+                  except Exception as e:
+                      problem(f"Phase 2 years {chunk} FAILED: {type(e).__name__}: {e}")
+                      raise
 
               events_url = f"https://api.github.com/users/{user}/events?per_page=100"
               try:
                   req = urllib.request.Request(events_url, headers=headers)
-                  with urllib.request.urlopen(req) as response:
+                  with urllib.request.urlopen(req, timeout=30) as response:
                       for event in json.loads(response.read().decode()):
                           if event.get('type') in ['PushEvent', 'PullRequestEvent', 'IssuesEvent']:
                               repo_full = event['repo']['name']
@@ -340,8 +369,8 @@ jobs:
                               if is_tracked(repo_full) and repo_full not in target_repos_dict:
                                   log(f"repo found only by events: {repo_full}")
                               target_repos_dict[repo_full] = {"owner": owner, "name": name}
-              except BaseException as e:
-                  problem(f"events API failed: {type(e).__name__}: {e}")
+              except Exception as e:
+                  log(f"WARNING: supplemental events lookup failed: {type(e).__name__}: {e}")
               log(f"target repos ({len(target_repos_dict)}): {sorted(target_repos_dict)}")
 
               # ==========================================
@@ -354,7 +383,7 @@ jobs:
                   defaultBranchRef {
                     target { ... on Commit { history(author: { id: $authorId }, first: 100, after: $cursor) {
                       pageInfo { hasNextPage endCursor }
-                      edges { node { oid additions deletions committedDate author { email } } }
+                      edges { node { oid additions deletions committedDate } }
                     }}}
                   }
                 }
@@ -366,28 +395,34 @@ jobs:
                   while True:
                       try:
                           c_res = run_graphql(commit_query, {"owner": repo['owner'], "name": repo['name'], "authorId": graphql_author_id, "cursor": cursor})
-                          repo_node = c_res.get('data', {}).get('repository') or {}
-                          branch_ref = repo_node.get('defaultBranchRef') or {}
-                          history = branch_ref.get('target', {}).get('history', {})
+                          repo_node = c_res.get('data', {}).get('repository')
+                          if repo_node is None:
+                              raise ScanAbort(f"Repository disappeared or is inaccessible: {repo_full}")
+                          branch_ref = repo_node.get('defaultBranchRef')
+                          if not branch_ref or not branch_ref.get('target'):
+                              raise ScanAbort(f"Default branch history is unavailable for {repo_full}; refusing partial scan")
+                          history = branch_ref['target'].get('history')
+                          if not isinstance(history, dict) or 'edges' not in history or 'pageInfo' not in history:
+                              raise ScanAbort(f"GitHub returned incomplete commit history for {repo_full}")
 
                           for edge in history.get('edges', []):
                               c = edge['node']
-
-                              # Extract known verified emails directly from GitHub's native metadata (Zero API overhead)
-                              if c.get('author') and c['author'].get('email'):
-                                  verified_emails_cache[c['author']['email'].lower()] = True
 
                               local_c[c['oid']] = {
                                   'repo': repo_full, 'added': c['additions'], 'removed': c['deletions'],
                                   'date': c['committedDate'], 'type': 'Direct'
                               }
-                          if history.get('pageInfo', {}).get('hasNextPage'):
-                              cursor = history['pageInfo']['endCursor']
+                          page_info = history.get('pageInfo', {})
+                          if page_info.get('hasNextPage'):
+                              next_cursor = page_info.get('endCursor')
+                              if not next_cursor or next_cursor == cursor:
+                                  raise ScanAbort(f"Invalid pagination cursor while reading {repo_full}; refusing partial history")
+                              cursor = next_cursor
                           else:
                               break
-                      except BaseException as e:
-                          problem(f"history of {repo_full} INCOMPLETE: {type(e).__name__}: {e}")
-                          break
+                      except Exception as e:
+                          problem(f"history of {repo_full} FAILED: {type(e).__name__}: {e}")
+                          raise
                   log(f"history {repo_full}: {len(local_c)} commits")
                   return repo_full, local_c
 
@@ -400,42 +435,7 @@ jobs:
               # ==========================================
               # Phase 4: Resolving Deep Search (Threaded)
               # ==========================================
-              phase("Phase 4: squashed / co-authored")
-
-              def is_email_owned_by_user(email, expected_author_id):
-                  email = email.lower().strip()
-                  if not email or "@" not in email: return False
-                  if email in verified_emails_cache: return verified_emails_cache[email]
-
-                  # Fallback to slow API ONLY if email was never used in Phase 3
-                  search_url = f"https://api.github.com/search/users?q={urllib.parse.quote(email)}"
-                  for attempt in range(1, SEARCH_MAX_RETRIES + 2):
-                      try:
-                          STATS['user_search_requests'] += 1
-                          req = urllib.request.Request(search_url, headers=search_headers)
-                          with urllib.request.urlopen(req) as response:
-                              res = json.loads(response.read().decode())
-                          is_owner = any(
-                              item.get('node_id') == expected_author_id
-                              for item in res.get('items', [])
-                          )
-                          verified_emails_cache[email] = is_owner
-                          return is_owner
-                      except urllib.error.HTTPError as e:
-                          if e.code in [403, 429] and attempt <= SEARCH_MAX_RETRIES:
-                              wait = rate_limit_wait(e, attempt)
-                              STATS['rate_limit_hits'] += 1
-                              STATS['sleep_seconds'] += int(wait)
-                              log(f"RATE LIMIT on user search: sleep {wait:.0f}s")
-                              time.sleep(wait)
-                              continue
-                          problem(f"email lookup failed HTTP {e.code}")
-                          break
-                      except Exception as e:
-                          problem(f"email lookup failed: {type(e).__name__}")
-                          break
-                  # Lookup failed (not a "no" answer): don't cache, so a later commit can retry it.
-                  return False
+              phase("Phase 4: GitHub-resolved author verification (Threaded)")
 
               commits_by_repo = {}
               for owner, repo_name, sha in commits_to_fetch:
@@ -455,7 +455,7 @@ jobs:
                   local_c = {}
                   query_parts = []
                   for idx, sha in enumerate(chunk):
-                      query_parts.append(f'c{idx}: object(oid: "{sha}") {{ ... on Commit {{ oid additions deletions committedDate message authors(first: 5) {{ edges {{ node {{ name user {{ id login }} }} }} }} }} }}')
+                      query_parts.append(f'c{idx}: object(oid: "{sha}") {{ ... on Commit {{ oid additions deletions committedDate authors(first: 100) {{ pageInfo {{ hasNextPage }} edges {{ node {{ name user {{ id login }} }} }} }} }} }}')
 
                   gql_query = f'query {{ repository(owner: "{owner}", name: "{repo_name}") {{ {" ".join(query_parts)} }} }}'
                   try:
@@ -464,33 +464,27 @@ jobs:
 
                       for idx, sha in enumerate(chunk):
                           c = repo_data.get(f"c{idx}")
-                          if not c: continue
+                          if not c:
+                              raise ScanAbort(f"Could not resolve searched commit {sha} in {owner}/{repo_name}; refusing partial scan")
+
+                          authors = c.get('authors')
+                          if not isinstance(authors, dict) or 'edges' not in authors or 'pageInfo' not in authors:
+                              raise ScanAbort(f"GitHub returned incomplete author data for commit {sha}; refusing partial validation")
+                          if authors.get('pageInfo', {}).get('hasNextPage'):
+                              raise ScanAbort(f"Commit {sha} has more than 100 author records; refusing incomplete author validation")
 
                           is_verified = False
 
                           # 1. Strict validation via GitHub's native author resolution
                           for a_edge in c.get('authors', {}).get('edges', []):
-                              node = a_edge.get('node', {})
+                              node = a_edge.get('node') or {}
                               a_user = node.get('user')
                               if a_user and a_user.get('id') == graphql_author_id:
                                   is_verified = True
                                   break
 
-                          # 2. Strict validation for Signed-off-by (Cache-first approach)
-                          if not is_verified:
-                              msg = c.get('message', '').lower()
-
-                              if "signed-off-by:" in msg or "co-authored-by:" in msg:
-                                  for line in msg.split('\n'):
-                                      line = line.strip()
-                                      if line.startswith("co-authored-by:") or line.startswith("signed-off-by:"):
-
-                                          email_match = re.search(r'<([^>]+)>', line)
-                                          if email_match:
-                                              extracted_email = email_match.group(1)
-                                              if is_email_owned_by_user(extracted_email, graphql_author_id):
-                                                  is_verified = True
-                                                  break
+                          # Do not treat Signed-off-by or an email search as proof of authorship.
+                          # GitHub must resolve an author/co-author to the exact account node ID.
 
                           if is_verified:
                               local_c[sha] = {
@@ -499,7 +493,8 @@ jobs:
                                   'type': 'Resolved'
                               }
                   except Exception as e:
-                      problem(f"resolve chunk {owner}/{repo_name} ({len(chunk)} shas) LOST: {type(e).__name__}: {e}")
+                      problem(f"resolve chunk {owner}/{repo_name} ({len(chunk)} shas) FAILED: {type(e).__name__}: {e}")
+                      raise
                   log(f"resolve {owner}/{repo_name}: {len(local_c)}/{len(chunk)} verified")
                   return local_c
 
@@ -571,31 +566,14 @@ jobs:
                   others = set().union(*[s for k, s in QUERY_RESULTS.items() if k != q])
                   log(f"found={len(shas):4d} only_here={len(shas-others):4d} q=[{q}]")
               phase1_seconds_stats = dict(STATS)
-              old_core = set().union(*[s for k, s in QUERY_RESULTS.items()
-                                       if any(k.endswith(f" {x}:{o}") for o in ORG_NAMES for x in ('org', 'user'))])
-
-              if os.environ.get('COMPARE') == 'true':
-                  phase("COMPARE: merged queries vs current queries")
-                  log("waiting 65s so the search budget resets")
-                  time.sleep(65)
-                  core = " ".join(f"org:{o}" for o in ORG_NAMES)
-                  terms = [f"author:{user}", f'"{user}"']
-                  if raw_name and raw_name.lower() != user.lower():
-                      terms.append(f'"{raw_name}"')
-                  new_core = set()
-                  for term in terms:
-                      new_core |= search_rest_query(f"{term} {core}")[0]
-                  log(f"current={len(old_core)} merged={len(new_core)} "
-                      f"missed_by_merged={len(old_core-new_core)} extra_in_merged={len(new_core-old_core)}")
-                  for c in sorted(old_core - new_core)[:30]:
-                      log(f"  missed: {c[0]}/{c[1]}@{c[2][:10]}")
-
               phase("SUMMARY")
-              log(f"stats before compare: {phase1_seconds_stats}")
+              log(f"API stats: {phase1_seconds_stats}")
               log(f"problems: {len(PROBLEMS)}")
               for p in PROBLEMS:
                   log("  - " + p)
               phase(None)
+          except ScanAbort:
+              sys.exit(1)
           except Exception as e:
               import traceback; traceback.print_exc()
               abort_with_error(f"Internal Processing Error: {str(e)}")
