@@ -7,10 +7,6 @@ on:
         description: "Full name (optional)"
         required: false
         default: ""
-      compare:
-        description: "Compare merged queries with current ones"
-        type: boolean
-        default: false
 
 jobs:
   debug-scan:
@@ -40,7 +36,6 @@ jobs:
           USER_INPUT: Galaxy-sc
           USER_ID: ${{ steps.who.outputs.id }}
           REAL_NAME_INPUT: ${{ inputs.full_name }}
-          COMPARE: ${{ inputs.compare }}
           GH_TOKEN: ${{ github.token }}
         run: |
           import urllib.request, urllib.parse, json, os, sys, re, time, math
@@ -226,12 +221,13 @@ jobs:
                   return min(3 * (2 ** attempt), 60)
 
               queries_to_run = set()
-              for org in ORG_NAMES:
-                  for qualifier in ['org', 'user']:
-                      queries_to_run.add(f"author:{user} {qualifier}:{org}")
-                      queries_to_run.add(f'"{user}" {qualifier}:{org}')
-                      if raw_name and raw_name.lower() != user.lower():
-                          queries_to_run.add(f'"{raw_name}" {qualifier}:{org}')
+              CORE = ' '.join(f"org:{o}" for o in ORG_NAMES)
+              TERMS = [f"author:{user}", f'"{user}"']
+              if raw_name and raw_name.lower() != user.lower():
+                  TERMS.append(f'"{raw_name}"')
+              for term in TERMS:
+                  queries_to_run.add(f"{term} {CORE}")
+              query_totals = {}
 
               for i in range(0, len(EXTERNAL_QUALIFIERS), SEARCH_BATCH_SIZE):
                   batch = ' '.join(EXTERNAL_QUALIFIERS[i:i + SEARCH_BATCH_SIZE])
@@ -245,6 +241,7 @@ jobs:
                   local_repos = {}
                   page = 1
                   rate_limit_retries = 0
+                  incomplete_retried = False
                   while page < 5:
                       encoded_query = urllib.parse.quote(q_str)
                       search_url = f"https://api.github.com/search/commits?q={encoded_query}&per_page=100&page={page}"
@@ -262,6 +259,10 @@ jobs:
                                   problem(f"incomplete_results=true (GitHub timed out) q=[{q_str}]")
                               if page == 1 and total > 400:
                                   problem(f"total_count={total} > 400, results will be truncated q=[{q_str}]")
+                              query_totals[q_str] = result.get('total_count', 0)
+                              if result.get('incomplete_results') and not incomplete_retried:
+                                  incomplete_retried = True
+                                  continue
                               for item in items:
                                   sha = item['sha']
                                   repo_full = item['repository']['full_name']
@@ -279,7 +280,10 @@ jobs:
                               wait = rate_limit_wait(e, rate_limit_retries)
                               STATS['rate_limit_hits'] += 1
                               STATS['sleep_seconds'] += int(wait)
-                              log(f"RATE LIMIT HTTP {e.code}: sleep {wait:.0f}s (retry {rate_limit_retries}) q=[{q_str}]")
+                              log(f"RATE LIMIT HTTP {e.code}: sleep {wait:.0f}s (retry {rate_limit_retries}) "
+                                  f"remaining={e.headers.get('X-RateLimit-Remaining')} "
+                                  f"retry_after={e.headers.get('Retry-After')} "
+                                  f"body={e.read().decode(errors='replace')[:200]} q=[{q_str}]")
                               time.sleep(wait)
                               continue
                           problem(f"search DROPPED HTTP {e.code} p{page} q=[{q_str}] body={e.read().decode(errors='replace')[:300]}")
@@ -292,12 +296,19 @@ jobs:
                   return local_commits, local_repos
 
               log(f"{len(queries_to_run)} queries to run")
-              with concurrent.futures.ThreadPoolExecutor(max_workers=6) as executor:
+              with concurrent.futures.ThreadPoolExecutor(max_workers=2) as executor:
                   futures = [executor.submit(search_rest_query, q) for q in queries_to_run]
                   for f in concurrent.futures.as_completed(futures):
                       c, r = f.result()
                       commits_to_fetch.update(c)
                       target_repos_dict.update(r)
+
+              for term in TERMS:
+                  if query_totals.get(f"{term} {CORE}", 0) > 400:
+                      for org in ORG_NAMES:
+                          c, r = search_rest_query(f"{term} org:{org}")
+                          commits_to_fetch.update(c)
+                          target_repos_dict.update(r)
 
               # ==========================================
               # Phase 2: Graph & Events (Batched)
@@ -405,11 +416,14 @@ jobs:
               def is_email_owned_by_user(email, expected_author_id):
                   email = email.lower().strip()
                   if not email or "@" not in email: return False
+                  m = re.fullmatch(r'(?:(\d+)\+)?([^@]+)@users\.noreply\.github\.com', email)
+                  if m:
+                      return m.group(1) == user_id if m.group(1) else m.group(2) == user.lower()
                   if email in verified_emails_cache: return verified_emails_cache[email]
 
                   # Fallback to slow API ONLY if email was never used in Phase 3
                   search_url = f"https://api.github.com/search/users?q={urllib.parse.quote(email)}"
-                  for attempt in range(1, SEARCH_MAX_RETRIES + 2):
+                  for attempt in range(1, 3):
                       try:
                           STATS['user_search_requests'] += 1
                           req = urllib.request.Request(search_url, headers=search_headers)
@@ -422,7 +436,7 @@ jobs:
                           verified_emails_cache[email] = is_owner
                           return is_owner
                       except urllib.error.HTTPError as e:
-                          if e.code in [403, 429] and attempt <= SEARCH_MAX_RETRIES:
+                          if e.code in [403, 429] and attempt == 1:
                               wait = rate_limit_wait(e, attempt)
                               STATS['rate_limit_hits'] += 1
                               STATS['sleep_seconds'] += int(wait)
@@ -574,27 +588,8 @@ jobs:
                   others = set().union(*[s for k, s in QUERY_RESULTS.items() if k != q])
                   log(f"found={len(shas):4d} only_here={len(shas-others):4d} q=[{q}]")
               phase1_seconds_stats = dict(STATS)
-              old_core = set().union(*[s for k, s in QUERY_RESULTS.items()
-                                       if any(k.endswith(f" {x}:{o}") for o in ORG_NAMES for x in ('org', 'user'))])
-
-              if os.environ.get('COMPARE') == 'true':
-                  phase("COMPARE: merged queries vs current queries")
-                  log("waiting 65s so the search budget resets")
-                  time.sleep(65)
-                  core = " ".join(f"org:{o}" for o in ORG_NAMES)
-                  terms = [f"author:{user}", f'"{user}"']
-                  if raw_name and raw_name.lower() != user.lower():
-                      terms.append(f'"{raw_name}"')
-                  new_core = set()
-                  for term in terms:
-                      new_core |= search_rest_query(f"{term} {core}")[0]
-                  log(f"current={len(old_core)} merged={len(new_core)} "
-                      f"missed_by_merged={len(old_core-new_core)} extra_in_merged={len(new_core-old_core)}")
-                  for c in sorted(old_core - new_core)[:30]:
-                      log(f"  missed: {c[0]}/{c[1]}@{c[2][:10]}")
-
               phase("SUMMARY")
-              log(f"stats before compare: {phase1_seconds_stats}")
+              log(f"stats: {phase1_seconds_stats}")
               log(f"problems: {len(PROBLEMS)}")
               for p in PROBLEMS:
                   log("  - " + p)
