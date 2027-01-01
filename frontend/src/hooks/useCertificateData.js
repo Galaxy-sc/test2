@@ -1,6 +1,5 @@
 import { useState, useEffect } from 'react';
 import { APP_CONFIG } from '../config';
-import { decodeBase64Json } from '../utils/base64';
 import { saveRecentCert } from '../utils/recentCerts';
 
 export const useCertificateData = (certId) => {
@@ -29,13 +28,16 @@ export const useCertificateData = (certId) => {
 
         if (isFresh) {
           try {
-            const apiUrl = `https://api.github.com/repos/${APP_CONFIG.github.owner}/${APP_CONFIG.github.repo}/contents/certs/${certId}.json?ref=${APP_CONFIG.github.branch}&t=${Date.now()}`;
-            const apiResponse = await fetch(apiUrl, { signal: controller.signal });
-            if (apiResponse.ok) {
-              const apiJson = await apiResponse.json();
-              data = decodeBase64Json(apiJson.content);
+            // Read through the Worker (no CDN cache) so a new certificate
+            // shows up right after the redirect.
+            const certUrl = `${APP_CONFIG.worker.baseUrl}/cert?id=${encodeURIComponent(certId)}`;
+            const certResponse = await fetch(certUrl, { signal: controller.signal, cache: 'no-store' });
+            if (certResponse.ok) {
+              data = await certResponse.json();
               if (data && String(data.id) === String(certId)) {
                 window.history.replaceState(null, '', `?id=${certId}`);
+              } else {
+                data = null;
               }
             }
           } catch (e) {

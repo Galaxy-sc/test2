@@ -71,16 +71,15 @@ const Verify = ({ onViewCertificate }) => {
 
     setPollStatus(`Resolving GitHub Identity for @${username}...`);
 
-    // Poll raw.githubusercontent.com instead of the REST contents API: raw
-    // responses are not bound by the 60/hour unauthenticated API limit, so
-    // we can poll often and show the certificate sooner.
-    const rawCertUrl = `https://raw.githubusercontent.com/${APP_CONFIG.github.owner}/${APP_CONFIG.github.repo}/${APP_CONFIG.github.branch}/certs/${userId}.json`;
-    const rawAttemptUrl = `https://raw.githubusercontent.com/${APP_CONFIG.github.owner}/${APP_CONFIG.github.repo}/${APP_CONFIG.github.branch}/attempts/${userId}.json`;
+    // Poll the Worker status endpoint. It reads the data branch through the
+    // GitHub API with no-store, so there is no CDN cache delay like with
+    // raw.githubusercontent.com.
+    const statusUrl = `${APP_CONFIG.worker.baseUrl}/status?id=${encodeURIComponent(userId)}`;
 
-    const fetchRawText = async (url) => {
+    const fetchStatus = async () => {
       try {
-        const res = await fetch(`${url}?t=${Date.now()}`, { cache: 'no-store' });
-        return res.ok ? await res.text() : null;
+        const res = await fetch(statusUrl, { cache: 'no-store' });
+        return res.ok ? await res.json() : null;
       } catch (e) {
         return null;
       }
@@ -90,12 +89,11 @@ const Verify = ({ onViewCertificate }) => {
     let initialAttemptText = null;
 
     try {
-      const [preCertText, preAttemptText] = await Promise.all([
-        fetchRawText(rawCertUrl),
-        fetchRawText(rawAttemptUrl)
-      ]);
-      initialCertText = preCertText;
-      initialAttemptText = preAttemptText;
+      const data = await fetchStatus();
+      if (data) {
+        initialCertText = data.cert ? JSON.stringify(data.cert) : null;
+        initialAttemptText = data.attempt ? JSON.stringify(data.attempt) : null;
+      }
     } catch (e) {
       // Ignore pre-check network errors and proceed to polling
     }
@@ -108,10 +106,10 @@ const Verify = ({ onViewCertificate }) => {
       setPollStatus(`Awaiting GitHub Actions background compilation... (Attempt ${attempts}/${maxAttempts})`);
 
       try {
-        const [attemptText, certText] = await Promise.all([
-          fetchRawText(rawAttemptUrl),
-          fetchRawText(rawCertUrl)
-        ]);
+        const data = await fetchStatus();
+        if (!data) return;
+        const attemptText = data.attempt ? JSON.stringify(data.attempt) : null;
+        const certText = data.cert ? JSON.stringify(data.cert) : null;
 
         if (attemptText && attemptText !== initialAttemptText) {
           try {
@@ -146,7 +144,7 @@ const Verify = ({ onViewCertificate }) => {
       } catch (err) {
         console.error(err);
       }
-    }, 2500);
+    }, 1500);
   };
 
   const handleNext = () => {

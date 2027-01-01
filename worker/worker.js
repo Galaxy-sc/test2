@@ -31,6 +31,56 @@ export default {
 
     const clearCsrfCookieHeader = `${COOKIE_NAME}=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=Lax`;
 
+    // Fast status endpoints for the frontend poller. The data branch is read
+    // through the GitHub API (no CDN cache, unlike raw.githubusercontent.com),
+    // so a new record is visible as soon as the workflow pushes it.
+    if ((url.pathname === "/status" || url.pathname === "/cert") && request.method === "GET") {
+      const jsonHeaders = {
+        "Content-Type": "application/json; charset=UTF-8",
+        "Cache-Control": "no-store",
+        "Access-Control-Allow-Origin": "*"
+      };
+      const id = url.searchParams.get("id") || "";
+      if (!/^\d+$/.test(id)) {
+        return new Response(JSON.stringify({ error: "invalid_id" }), { status: 400, headers: jsonHeaders });
+      }
+
+      const readRecord = async (path) => {
+        const res = await fetch(
+          `https://api.github.com/repos/${env.REPO_OWNER}/${env.REPO_NAME}/contents/${path}?ref=data`,
+          {
+            headers: {
+              "Accept": "application/vnd.github.v3+json",
+              "Authorization": `Bearer ${env.ADMIN_GITHUB_PAT}`,
+              "Cache-Control": "no-cache",
+              "User-Agent": "OWASP-CRT-App"
+            }
+          }
+        );
+        if (!res.ok) return null;
+        try {
+          const meta = await res.json();
+          return JSON.parse(decodeURIComponent(escape(atob(meta.content))));
+        } catch {
+          return null;
+        }
+      };
+
+      if (url.pathname === "/cert") {
+        const cert = await readRecord(`certs/${id}.json`);
+        if (!cert) {
+          return new Response(JSON.stringify({ error: "not_found" }), { status: 404, headers: jsonHeaders });
+        }
+        return new Response(JSON.stringify(cert), { status: 200, headers: jsonHeaders });
+      }
+
+      const [cert, attempt] = await Promise.all([
+        readRecord(`certs/${id}.json`),
+        readRecord(`attempts/${id}.json`)
+      ]);
+      return new Response(JSON.stringify({ cert, attempt }), { status: 200, headers: jsonHeaders });
+    }
+
     if (url.pathname === "/start") {
       const rawName = url.searchParams.get("name") || "";
       const safeName = sanitizeFullName(rawName);
