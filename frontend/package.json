@@ -1,6 +1,7 @@
 {
   "name": "owasp-crt",
   "version": "2.0.0",
+  "homepage": "/test2/",
   "private": true,
   "type": "module",
   "scripts": {
