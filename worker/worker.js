@@ -140,12 +140,14 @@ export default {
       let cooldownSince = 0;
       let blockedByFailedAttempt = false;
 
-      const certRecord = await readDataRecord(`certs/${verifiedUserId}.json`);
+      const [certRecord, attemptRecord] = await Promise.all([
+        readDataRecord(`certs/${verifiedUserId}.json`),
+        readDataRecord(`attempts/${verifiedUserId}.json`)
+      ]);
       if (certRecord) {
         cooldownSince = Math.max(cooldownSince, certRecord.last_issued || 0);
       }
 
-      const attemptRecord = await readDataRecord(`attempts/${verifiedUserId}.json`);
       if (attemptRecord) {
         const attemptMessage = String(attemptRecord.message || "");
         const attemptCountsAgainstCooldown =

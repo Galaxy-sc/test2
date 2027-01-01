@@ -1,7 +1,6 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { ArrowRight, Github, CheckCircle2, Loader2, AlertCircle } from 'lucide-react';
 import { APP_CONFIG } from '../config';
-import { decodeBase64Json } from '../utils/base64';
 import RecentCerts from './RecentCerts';
 
 const Verify = ({ onViewCertificate }) => {
@@ -72,37 +71,51 @@ const Verify = ({ onViewCertificate }) => {
 
     setPollStatus(`Resolving GitHub Identity for @${username}...`);
 
-    const apiCertUrl = `https://api.github.com/repos/${APP_CONFIG.github.owner}/${APP_CONFIG.github.repo}/contents/certs/${userId}.json?ref=${APP_CONFIG.github.branch}`;
-    const apiAttemptUrl = `https://api.github.com/repos/${APP_CONFIG.github.owner}/${APP_CONFIG.github.repo}/contents/attempts/${userId}.json?ref=${APP_CONFIG.github.branch}`;
+    // Poll raw.githubusercontent.com instead of the REST contents API: raw
+    // responses are not bound by the 60/hour unauthenticated API limit, so
+    // we can poll often and show the certificate sooner.
     const rawCertUrl = `https://raw.githubusercontent.com/${APP_CONFIG.github.owner}/${APP_CONFIG.github.repo}/${APP_CONFIG.github.branch}/certs/${userId}.json`;
+    const rawAttemptUrl = `https://raw.githubusercontent.com/${APP_CONFIG.github.owner}/${APP_CONFIG.github.repo}/${APP_CONFIG.github.branch}/attempts/${userId}.json`;
 
-    let initialSha = null;
-    let initialAttemptSha = null;
+    const fetchRawText = async (url) => {
+      try {
+        const res = await fetch(`${url}?t=${Date.now()}`, { cache: 'no-store' });
+        return res.ok ? await res.text() : null;
+      } catch (e) {
+        return null;
+      }
+    };
+
+    let initialCertText = null;
+    let initialAttemptText = null;
 
     try {
-      const [preCert, preAttempt] = await Promise.all([
-        fetch(`${apiCertUrl}&t=${Date.now()}`),
-        fetch(`${apiAttemptUrl}&t=${Date.now()}`)
+      const [preCertText, preAttemptText] = await Promise.all([
+        fetchRawText(rawCertUrl),
+        fetchRawText(rawAttemptUrl)
       ]);
-      if (preCert.ok) initialSha = (await preCert.json()).sha;
-      if (preAttempt.ok) initialAttemptSha = (await preAttempt.json()).sha;
+      initialCertText = preCertText;
+      initialAttemptText = preAttemptText;
     } catch (e) {
       // Ignore pre-check network errors and proceed to polling
     }
 
     let attempts = 0;
-    const maxAttempts = 23;
+    const maxAttempts = 80;
 
     pollIntervalRef.current = setInterval(async () => {
       attempts++;
       setPollStatus(`Awaiting GitHub Actions background compilation... (Attempt ${attempts}/${maxAttempts})`);
 
       try {
-        const attemptRes = await fetch(`${apiAttemptUrl}&t=${Date.now()}`);
-        if (attemptRes.ok) {
-          const attemptJson = await attemptRes.json();
-          if (!initialAttemptSha || attemptJson.sha !== initialAttemptSha) {
-            const attemptData = decodeBase64Json(attemptJson.content);
+        const [attemptText, certText] = await Promise.all([
+          fetchRawText(rawAttemptUrl),
+          fetchRawText(rawCertUrl)
+        ]);
+
+        if (attemptText && attemptText !== initialAttemptText) {
+          try {
+            const attemptData = JSON.parse(attemptText);
             const nowSeconds = Math.floor(Date.now() / 1000);
             if (attemptData.status === 'error' && attemptData.last_attempt && (nowSeconds - attemptData.last_attempt < 300)) {
               clearInterval(pollIntervalRef.current);
@@ -110,42 +123,30 @@ const Verify = ({ onViewCertificate }) => {
               setStep(1);
               return;
             }
+          } catch (parseError) {
+            // Partially written JSON; try again on the next poll.
           }
         }
 
-        const res = await fetch(`${apiCertUrl}&t=${Date.now()}`);
-        let isUpdated = false;
-
-        if (res.ok) {
-          const data = await res.json();
-          if (!initialSha || data.sha !== initialSha || attempts >= maxAttempts) {
-            isUpdated = true;
-          }
-        } else if (res.status === 403 || res.status === 429) {
-          // Fallback to raw content URL if GitHub REST API rate limit is reached
-          const rawRes = await fetch(`${rawCertUrl}?t=${Date.now()}`);
-          if (rawRes.ok) {
-            isUpdated = true;
-          }
-        } else if (res.status === 404 && attempts >= maxAttempts) {
-          clearInterval(pollIntervalRef.current);
-          setErrorMsg("TIMEOUT: Certificate generation took too long or failed silently.");
-          setStep(1);
-          return;
-        }
-
-        if (isUpdated) {
+        if (certText && certText !== initialCertText) {
           clearInterval(pollIntervalRef.current);
           setPollStatus("Matrix Generated Successfully!");
           setStep(4);
           redirectTimeoutRef.current = setTimeout(() => {
             window.location.href = `?id=${userId}&fresh=true`;
-          }, 2000);
+          }, 1000);
+          return;
+        }
+
+        if (attempts >= maxAttempts) {
+          clearInterval(pollIntervalRef.current);
+          setErrorMsg("TIMEOUT: Certificate generation took too long or failed silently.");
+          setStep(1);
         }
       } catch (err) {
         console.error(err);
       }
-    }, 8000);
+    }, 2500);
   };
 
   const handleNext = () => {
