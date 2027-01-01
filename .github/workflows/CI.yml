@@ -1,0 +1,23 @@
+name: CI
+
+on: [pull_request]
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 20
+
+      - name: Lint Worker
+        run: npx --yes eslint@10 worker/worker.js worker/worker.test.mjs
+
+      - name: Test Worker
+        run: node --test worker/worker.test.mjs
+
+      - name: Validate Worker
+        run: npx --yes wrangler@4 deploy --dry-run --outdir=dist

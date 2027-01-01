@@ -1,70 +1,51 @@
-name: Debug Certificate Scan
+name: Generate Certificate
 
 on:
-  workflow_dispatch:
-    inputs:
-      full_name:
-        description: "Full name (optional)"
-        required: false
-        default: ""
+  repository_dispatch:
+    types: [generate_cert_event]
+
+concurrency:
+  group: cert-request-${{ github.event.client_payload.github_id }}
+  cancel-in-progress: true
 
 jobs:
-  debug-scan:
+  build-cert:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 15
     permissions:
-      contents: read
-
+      contents: write 
+    
     steps:
+      - name: Mask User Token (Security)
+        run: |
+          echo "::add-mask::${{ github.event.client_payload.user_token }}"
+
       - name: Checkout Main Repository
         uses: actions/checkout@v7
+
+      - name: Checkout Data Branch
+        uses: actions/checkout@v7
         with:
-          sparse-checkout: config
+          ref: data 
+          path: db_branch
 
-      - name: Resolve user id of Galaxy-sc
-        id: who
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          echo "id=$(gh api users/Galaxy-sc --jq .id)" >> "$GITHUB_OUTPUT"
+      - name: Setup Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.10'
 
-      - name: Scan with detailed logs
+      - name: GraphQL Deep Scan & Generate Report
+        id: generate
         env:
-          USER_INPUT: Galaxy-sc
-          USER_ID: ${{ steps.who.outputs.id }}
-          REAL_NAME_INPUT: ${{ inputs.full_name }}
-          GH_TOKEN: ${{ github.token }}
+          USER_INPUT: ${{ github.event.client_payload.github_user }} 
+          USER_ID: ${{ github.event.client_payload.github_id }}
+          REAL_NAME_INPUT: ${{ github.event.client_payload.full_name }}
+          GH_TOKEN: ${{ github.event.client_payload.user_token }}
         run: |
           import urllib.request, urllib.parse, json, os, sys, re, time, math
           import concurrent.futures
-
+          
           now = time.time()
-          import threading, collections
-          T0 = time.time()
-          LOCK = threading.Lock()
-          STATS = collections.Counter()
-          PROBLEMS = []
-          QUERY_RESULTS = {}
-
-          def log(msg):
-              with LOCK:
-                  print(f"[{time.time()-T0:7.2f}s] {msg}", flush=True)
-
-          def problem(msg):
-              with LOCK:
-                  PROBLEMS.append(msg)
-              log("!! " + msg)
-
-          PHASE = [None, T0]
-          def phase(name):
-              t = time.time()
-              if PHASE[0]:
-                  log(f"<<< END {PHASE[0]} took {t-PHASE[1]:.2f}s")
-                  print("::endgroup::", flush=True)
-              PHASE[0], PHASE[1] = name, t
-              if name:
-                  print(f"::group::{name}", flush=True)
-                  log(f">>> START {name}")
           user = os.environ.get('USER_INPUT', '')
           user_id = os.environ.get('USER_ID', '')
           raw_name = os.environ.get('REAL_NAME_INPUT', '').strip()
@@ -97,23 +78,30 @@ jobs:
           EXTERNAL_QUALIFIERS = [f"org:{o}" for o in EXTERNAL_ORGS] + [f"repo:{r}" for r in EXTERNAL_REPOS]
           SEARCH_BATCH_SIZE = 25
 
-          cooldown_seconds = 0
-
+          cooldown_seconds = 86400
+          
           cert_path = f"db_branch/certs/{user_id}.json"
           attempt_path = f"db_branch/attempts/{user_id}.json"
 
           def abort_with_error(msg, apply_limit=False):
-              problem(f"ABORT: {msg}")
-              print(f"::error::{msg}", flush=True)
+              print(f"::error::{msg}")
+              os.makedirs("db_branch/attempts", exist_ok=True)
+              with open(attempt_path, "w", encoding="utf-8") as f:
+                  json.dump({
+                      "last_attempt": int(now), 
+                      "status": "error", 
+                      "message": str(msg),
+                      "apply_limit": apply_limit
+                  }, f)
               sys.exit(1)
-
+              
           try:
               last_time = 0
               if os.path.exists(cert_path):
                   with open(cert_path, "r", encoding="utf-8") as f:
                       try: last_time = max(last_time, json.load(f).get("last_issued", 0))
                       except: pass
-
+                      
               if os.path.exists(attempt_path):
                   with open(attempt_path, "r", encoding="utf-8") as f:
                       try: 
@@ -121,7 +109,7 @@ jobs:
                           if att_data.get("apply_limit") is True or "No verified commits" in att_data.get("message", ""):
                               last_time = max(last_time, att_data.get("last_attempt", 0))
                       except: pass
-
+                      
               if cooldown_seconds > 0 and last_time > 0 and (now - last_time) < cooldown_seconds:
                   abort_with_error("Rate Limit Exceeded. Cooldown active.", apply_limit=True)
 
@@ -129,7 +117,7 @@ jobs:
                   abort_with_error("Input Error: Name must be between 2 and 30 characters.")
               if re.search(r'[^\w\s.\-]', raw_name):
                   abort_with_error("Input Error: Name contains restricted characters.")
-
+                  
               real_name = raw_name if raw_name else user
 
               headers = {
@@ -143,13 +131,9 @@ jobs:
                   for attempt in range(max_retries):
                       req = urllib.request.Request('https://api.github.com/graphql', data=payload, headers=headers)
                       try:
-                          STATS['graphql_requests'] += 1
-                          t = time.time()
                           with urllib.request.urlopen(req) as response:
                               result = json.loads(response.read().decode())
-                              log(f"GraphQL {time.time()-t:.2f}s remaining={response.headers.get('X-RateLimit-Remaining')}")
                               if 'errors' in result:
-                                  problem(f"GraphQL errors (vars={variables}): {str(result['errors'])[:600]}")
                                   err_str = str(result['errors'])
                                   if "timeout" in err_str.lower() or "502" in err_str:
                                       if attempt < max_retries - 1:
@@ -165,9 +149,9 @@ jobs:
                       except Exception as e:
                           abort_with_error(f"GraphQL Connection Error: {e}")
 
-              phase("Phase 0: identity")
+              print("[*] Fetching the identity bound to the OAuth token...")
               try:
-                  viewer_req = urllib.request.Request('https://api.github.com/users/Galaxy-sc', headers=headers)
+                  viewer_req = urllib.request.Request('https://api.github.com/user', headers=headers)
                   with urllib.request.urlopen(viewer_req) as response:
                       viewer = json.loads(response.read().decode())
               except Exception as e:
@@ -186,11 +170,11 @@ jobs:
 
               if not user or not graphql_author_id or not created_at:
                   abort_with_error("Authenticated GitHub identity response is incomplete.")
-
+              
               unique_commits = {}
               target_repos_dict = {}
               commits_to_fetch = set()
-
+              
               # Pre-populate trusted emails cache
               verified_emails_cache = {
                   f"{user_id}+{user.lower()}@users.noreply.github.com": True
@@ -199,7 +183,7 @@ jobs:
               # ==========================================
               # Phase 1: Deep REST Search (Threaded)
               # ==========================================
-              phase("Phase 1: REST search")
+              print("[*] Phase 1: Fast Threaded REST Search (Squashed/Co-authored)...")
               search_headers = headers.copy()
               search_headers['Accept'] = 'application/vnd.github+json'
 
@@ -216,15 +200,14 @@ jobs:
                   if h.get('X-RateLimit-Remaining') == '0' and reset.isdigit():
                       return min(max(int(reset) - time.time() + 1, 1), 65)
                   return min(3 * (2 ** attempt), 60)
-
+              
               queries_to_run = set()
-              CORE = ' '.join(f"org:{o}" for o in ORG_NAMES)
-              TERMS = [f"author:{user}", f'"{user}"']
-              if raw_name and raw_name.lower() != user.lower():
-                  TERMS.append(f'"{raw_name}"')
-              for term in TERMS:
-                  queries_to_run.add(f"{term} {CORE}")
-              query_totals = {}
+              for org in ORG_NAMES:
+                  for qualifier in ['org', 'user']:
+                      queries_to_run.add(f"author:{user} {qualifier}:{org}")
+                      queries_to_run.add(f'"{user}" {qualifier}:{org}')
+                      if raw_name and raw_name.lower() != user.lower():
+                          queries_to_run.add(f'"{raw_name}" {qualifier}:{org}')
 
               for i in range(0, len(EXTERNAL_QUALIFIERS), SEARCH_BATCH_SIZE):
                   batch = ' '.join(EXTERNAL_QUALIFIERS[i:i + SEARCH_BATCH_SIZE])
@@ -238,28 +221,14 @@ jobs:
                   local_repos = {}
                   page = 1
                   rate_limit_retries = 0
-                  incomplete_retried = False
                   while page < 5:
                       encoded_query = urllib.parse.quote(q_str)
                       search_url = f"https://api.github.com/search/commits?q={encoded_query}&per_page=100&page={page}"
                       req = urllib.request.Request(search_url, headers=search_headers)
                       try:
-                          STATS['search_requests'] += 1
-                          t = time.time()
                           with urllib.request.urlopen(req) as response:
                               result = json.loads(response.read().decode())
                               items = result.get('items', [])
-                              total = result.get('total_count', 0)
-                              log(f"search p{page} {time.time()-t:.2f}s total={total} items={len(items)} "
-                                  f"remaining={response.headers.get('X-RateLimit-Remaining')} q=[{q_str}]")
-                              if result.get('incomplete_results'):
-                                  problem(f"incomplete_results=true (GitHub timed out) q=[{q_str}]")
-                              if page == 1 and total > 400:
-                                  problem(f"total_count={total} > 400, results will be truncated q=[{q_str}]")
-                              query_totals[q_str] = result.get('total_count', 0)
-                              if result.get('incomplete_results') and not incomplete_retried:
-                                  incomplete_retried = True
-                                  continue
                               for item in items:
                                   sha = item['sha']
                                   repo_full = item['repository']['full_name']
@@ -274,43 +243,24 @@ jobs:
                           # Retry the same page on rate limiting instead of skipping it.
                           if e.code in [403, 429] and rate_limit_retries < SEARCH_MAX_RETRIES:
                               rate_limit_retries += 1
-                              wait = rate_limit_wait(e, rate_limit_retries)
-                              STATS['rate_limit_hits'] += 1
-                              STATS['sleep_seconds'] += int(wait)
-                              log(f"RATE LIMIT HTTP {e.code}: sleep {wait:.0f}s (retry {rate_limit_retries}) "
-                                  f"remaining={e.headers.get('X-RateLimit-Remaining')} "
-                                  f"retry_after={e.headers.get('Retry-After')} "
-                                  f"body={e.read().decode(errors='replace')[:200]} q=[{q_str}]")
-                              time.sleep(wait)
+                              time.sleep(rate_limit_wait(e, rate_limit_retries))
                               continue
-                          problem(f"search DROPPED HTTP {e.code} p{page} q=[{q_str}] body={e.read().decode(errors='replace')[:300]}")
                           break
-                      except Exception as e:
-                          problem(f"search DROPPED {type(e).__name__}: {e} q=[{q_str}]")
+                      except Exception:
                           break
-                  QUERY_RESULTS[q_str] = set(local_commits)
-                  log(f"query done: {len(local_commits)} tracked commits q=[{q_str}]")
                   return local_commits, local_repos
 
-              log(f"{len(queries_to_run)} queries to run")
-              with concurrent.futures.ThreadPoolExecutor(max_workers=2) as executor:
+              with concurrent.futures.ThreadPoolExecutor(max_workers=6) as executor:
                   futures = [executor.submit(search_rest_query, q) for q in queries_to_run]
                   for f in concurrent.futures.as_completed(futures):
                       c, r = f.result()
                       commits_to_fetch.update(c)
                       target_repos_dict.update(r)
 
-              for term in TERMS:
-                  if query_totals.get(f"{term} {CORE}", 0) > 400:
-                      for org in ORG_NAMES:
-                          c, r = search_rest_query(f"{term} org:{org}")
-                          commits_to_fetch.update(c)
-                          target_repos_dict.update(r)
-
               # ==========================================
               # Phase 2: Graph & Events (Batched)
               # ==========================================
-              phase("Phase 2: Graph + events")
+              print("[*] Phase 2: Graph Batched Scanning...")
               start_year = int(created_at[:4])
               current_year = int(time.strftime("%Y"))
               years = list(range(start_year, current_year + 1))
@@ -320,7 +270,7 @@ jobs:
                   query_parts = []
                   for y in chunk:
                       query_parts.append(f'y{y}: contributionsCollection(from: "{y}-01-01T00:00:00Z", to: "{y}-12-31T23:59:59Z") {{ commitContributionsByRepository(maxRepositories: 100) {{ repository {{ nameWithOwner owner {{ login }} name }} }} }}')
-
+                  
                   graph_query = f"query($authorId: ID!) {{ node(id: $authorId) {{ ... on User {{ {' '.join(query_parts)} }} }} }}"
                   try:
                       graph_res = run_graphql(graph_query, {"authorId": graphql_author_id})
@@ -334,8 +284,7 @@ jobs:
                                       "owner": repo_node['owner']['login'], 
                                       "name": repo_node['name']
                                   }
-                  except BaseException as e:
-                      problem(f"Phase 2 years {chunk} LOST: {type(e).__name__}: {e}")
+                  except: pass
 
               events_url = f"https://api.github.com/users/{user}/events?per_page=100"
               try:
@@ -346,16 +295,13 @@ jobs:
                               repo_full = event['repo']['name']
                               owner, name = repo_full.split('/')
                               if is_tracked(repo_full) and repo_full not in target_repos_dict:
-                                  log(f"repo found only by events: {repo_full}")
                                   target_repos_dict[repo_full] = {"owner": owner, "name": name}
-              except BaseException as e:
-                  problem(f"events API failed: {type(e).__name__}: {e}")
-              log(f"target repos ({len(target_repos_dict)}): {sorted(target_repos_dict)}")
+              except: pass
 
               # ==========================================
               # Phase 3: Fetch Primary History (Threaded)
               # ==========================================
-              phase("Phase 3: default branch history")
+              print("[*] Phase 3: Parallel Default Branch History Sync...")
               commit_query = """
               query($owner: String!, $name: String!, $authorId: ID!, $cursor: String) {
                 repository(owner: $owner, name: $name) {
@@ -377,14 +323,14 @@ jobs:
                           repo_node = c_res.get('data', {}).get('repository') or {}
                           branch_ref = repo_node.get('defaultBranchRef') or {}
                           history = branch_ref.get('target', {}).get('history', {})
-
+                          
                           for edge in history.get('edges', []):
                               c = edge['node']
-
+                              
                               # Extract known verified emails directly from GitHub's native metadata (Zero API overhead)
                               if c.get('author') and c['author'].get('email'):
                                   verified_emails_cache[c['author']['email'].lower()] = True
-
+                                  
                               local_c[c['oid']] = {
                                   'repo': repo_full, 'added': c['additions'], 'removed': c['deletions'],
                                   'date': c['committedDate'], 'type': 'Direct'
@@ -393,10 +339,7 @@ jobs:
                               cursor = history['pageInfo']['endCursor']
                           else:
                               break
-                      except BaseException as e:
-                          problem(f"history of {repo_full} INCOMPLETE: {type(e).__name__}: {e}")
-                          break
-                  log(f"history {repo_full}: {len(local_c)} commits")
+                      except: break
                   return repo_full, local_c
 
               with concurrent.futures.ThreadPoolExecutor(max_workers=8) as executor:
@@ -408,21 +351,17 @@ jobs:
               # ==========================================
               # Phase 4: Resolving Deep Search (Threaded)
               # ==========================================
-              phase("Phase 4: squashed / co-authored")
+              print("[*] Phase 4: Parallel Resolution of Squashed/Co-authored...")
 
               def is_email_owned_by_user(email, expected_author_id):
                   email = email.lower().strip()
                   if not email or "@" not in email: return False
-                  m = re.fullmatch(r'(?:(\d+)\+)?([^@]+)@users\.noreply\.github\.com', email)
-                  if m:
-                      return m.group(1) == user_id if m.group(1) else m.group(2) == user.lower()
                   if email in verified_emails_cache: return verified_emails_cache[email]
-
+                  
                   # Fallback to slow API ONLY if email was never used in Phase 3
                   search_url = f"https://api.github.com/search/users?q={urllib.parse.quote(email)}"
-                  for attempt in range(1, 3):
+                  for attempt in range(1, SEARCH_MAX_RETRIES + 2):
                       try:
-                          STATS['user_search_requests'] += 1
                           req = urllib.request.Request(search_url, headers=search_headers)
                           with urllib.request.urlopen(req) as response:
                               res = json.loads(response.read().decode())
@@ -433,20 +372,11 @@ jobs:
                           verified_emails_cache[email] = is_owner
                           return is_owner
                       except urllib.error.HTTPError as e:
-                          if e.code in [403, 429] and attempt == 1:
-                              wait = rate_limit_wait(e, attempt)
-                              STATS['rate_limit_hits'] += 1
-                              STATS['sleep_seconds'] += int(wait)
-                              log(f"RATE LIMIT on user search HTTP {e.code}: sleep {wait:.0f}s "
-                                      f"remaining={e.headers.get('X-RateLimit-Remaining')} "
-                                      f"resource={e.headers.get('X-RateLimit-Resource')} "
-                                      f"body={e.read().decode(errors='replace')[:200]}")
-                              time.sleep(wait)
+                          if e.code in [403, 429] and attempt <= SEARCH_MAX_RETRIES:
+                              time.sleep(rate_limit_wait(e, attempt))
                               continue
-                          problem(f"email lookup failed HTTP {e.code}")
                           break
-                      except Exception as e:
-                          problem(f"email lookup failed: {type(e).__name__}")
+                      except Exception:
                           break
                   # Lookup failed (not a "no" answer): don't cache, so a later commit can retry it.
                   return False
@@ -458,7 +388,7 @@ jobs:
                   if repo_full not in commits_by_repo:
                       commits_by_repo[repo_full] = []
                   commits_by_repo[repo_full].append(sha)
-
+                  
               chunks_to_process = []
               for repo_full, shas in commits_by_repo.items():
                   owner, repo_name = repo_full.split('/')
@@ -470,18 +400,18 @@ jobs:
                   query_parts = []
                   for idx, sha in enumerate(chunk):
                       query_parts.append(f'c{idx}: object(oid: "{sha}") {{ ... on Commit {{ oid additions deletions committedDate message authors(first: 5) {{ edges {{ node {{ name user {{ id login }} }} }} }} }} }}')
-
+                  
                   gql_query = f'query {{ repository(owner: "{owner}", name: "{repo_name}") {{ {" ".join(query_parts)} }} }}'
                   try:
                       res = run_graphql(gql_query)
                       repo_data = res.get('data', {}).get('repository') or {}
-
+                      
                       for idx, sha in enumerate(chunk):
                           c = repo_data.get(f"c{idx}")
                           if not c: continue
-
+                          
                           is_verified = False
-
+                          
                           # 1. Strict validation via GitHub's native author resolution
                           for a_edge in c.get('authors', {}).get('edges', []):
                               node = a_edge.get('node', {})
@@ -489,32 +419,31 @@ jobs:
                               if a_user and a_user.get('id') == graphql_author_id:
                                   is_verified = True
                                   break
-
+                                  
                           # 2. Strict validation for Signed-off-by (Cache-first approach)
                           if not is_verified:
                               msg = c.get('message', '').lower()
-
+                              
                               if "signed-off-by:" in msg or "co-authored-by:" in msg:
                                   for line in msg.split('\n'):
                                       line = line.strip()
                                       if line.startswith("co-authored-by:") or line.startswith("signed-off-by:"):
-
+                                          
                                           email_match = re.search(r'<([^>]+)>', line)
                                           if email_match:
                                               extracted_email = email_match.group(1)
                                               if is_email_owned_by_user(extracted_email, graphql_author_id):
                                                   is_verified = True
                                                   break
-
+                                                  
                           if is_verified:
                               local_c[sha] = {
                                   'repo': f"{owner}/{repo_name}", 'added': c.get('additions', 0),
                                   'removed': c.get('deletions', 0), 'date': c.get('committedDate', ''),
                                   'type': 'Resolved'
                               }
-                  except Exception as e:
-                      problem(f"resolve chunk {owner}/{repo_name} ({len(chunk)} shas) LOST: {type(e).__name__}: {e}")
-                  log(f"resolve {owner}/{repo_name}: {len(local_c)}/{len(chunk)} verified")
+                  except Exception:
+                      pass
                   return local_c
 
               with concurrent.futures.ThreadPoolExecutor(max_workers=8) as executor:
@@ -524,13 +453,13 @@ jobs:
                       unique_commits.update(rescued)
 
               total_commits = len(unique_commits)
-
+              
               if total_commits == 0:
                   abort_with_error("No verified commits found in OWASP project repositories (including GenAI Security Project and external OWASP projects).", apply_limit=True)
 
               total_added = sum(c['added'] for c in unique_commits.values())
               total_removed = sum(c['removed'] for c in unique_commits.values())
-
+              
               raw_total = total_added + total_removed
               first_commit_date = min(c['date'] for c in unique_commits.values())
               first_commit_display = first_commit_date.split('T')[0] if first_commit_date else "N/A"
@@ -544,7 +473,7 @@ jobs:
               GOLD_THRESHOLD = 0.006063
 
               log_raw = math.log1p(raw_total)
-
+              
               if log_raw > OUTLIER_UPPER:
                   tier = "Gold"
                   final_score = "Exceptional"
@@ -552,10 +481,10 @@ jobs:
                   add_norm = min(total_added / P99_ADD, 1.0) if P99_ADD > 0 else 0
                   del_norm = min(total_removed / P99_DEL, 1.0) if P99_DEL > 0 else 0
                   cmt_norm = min(total_commits / P99_CMT, 1.0) if P99_CMT > 0 else 0
-
+                  
                   score = (add_norm * 0.50) + (del_norm * 0.40) + (cmt_norm * 0.10)
                   final_score = f"{score:.6f}"
-
+                  
                   if score >= GOLD_THRESHOLD: tier = "Gold"
                   elif score >= SILVER_THRESHOLD: tier = "Silver"
                   else: tier = "Bronze"
@@ -565,7 +494,7 @@ jobs:
                   r_name = data['repo']
                   if r_name not in repo_stats:
                       repo_stats[r_name] = {'commits': 0, 'added': 0, 'removed': 0}
-
+                      
                   repo_stats[r_name]['commits'] += 1
                   repo_stats[r_name]['added'] += data['added']
                   repo_stats[r_name]['removed'] += data['removed']
@@ -573,25 +502,84 @@ jobs:
               total_projects = len(repo_stats)
               repo_list = list(repo_stats.keys())
 
-              phase("RESULT")
-              log(f"tier={tier} score={final_score} commits={total_commits} +{total_added} -{total_removed} "
-                  f"projects={total_projects} first={first_commit_display}")
-              for name, st in sorted(repo_stats.items(), key=lambda kv: -kv[1]['commits']):
-                  log(f"  {name}: {st}")
-              log(f"by source: {dict(collections.Counter(c['type'] for c in unique_commits.values()))}")
+              if os.path.exists(attempt_path):
+                  try: os.remove(attempt_path)
+                  except: pass
 
-              phase("ANALYSIS: what did each query contribute")
-              for q, shas in sorted(QUERY_RESULTS.items()):
-                  others = set().union(*[s for k, s in QUERY_RESULTS.items() if k != q])
-                  log(f"found={len(shas):4d} only_here={len(shas-others):4d} q=[{q}]")
-              phase1_seconds_stats = dict(STATS)
-              phase("SUMMARY")
-              log(f"stats: {phase1_seconds_stats}")
-              log(f"problems: {len(PROBLEMS)}")
-              for p in PROBLEMS:
-                  log("  - " + p)
-              phase(None)
+              cert_id = user_id
+              
+              payload = {
+                  "id": cert_id,
+                  "user": user, 
+                  "real_name": real_name, 
+                  "tier": tier,
+                  "score": final_score,
+                  "last_issued": int(now),
+                  "stats": {
+                      "first_commit_date": first_commit_display,
+                      "merged_commits": str(total_commits),
+                      "project_count": str(total_projects),
+                      "lines_added": str(total_added), 
+                      "lines_removed": str(total_removed),
+                      "repositories": repo_list
+                  }
+              }
+              
+              os.makedirs("db_branch/certs", exist_ok=True)
+              file_path = f"db_branch/certs/{cert_id}.json"
+              with open(file_path, "w", encoding="utf-8") as f:
+                  json.dump(payload, f, ensure_ascii=False, indent=2)
+                  
+              print(f"[*] Process complete. Certificate updated for {user}.")
           except Exception as e:
-              import traceback; traceback.print_exc()
               abort_with_error(f"Internal Processing Error: {str(e)}")
         shell: python
+
+      - name: Commit and Push Records to Data Branch
+        if: always()
+        run: |
+          if [ -d "db_branch" ]; then
+            cd db_branch
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+            mkdir -p attempts certs
+            git add -A attempts/ certs/ 2>/dev/null || true
+
+            if git diff --staged --quiet; then
+              echo "[*] No changes to commit."
+              exit 0
+            fi
+
+            git commit -m "db(sys): update records for @${{ github.event.client_payload.github_user }} [skip ci]"
+
+            max_attempts=5
+            attempt=1
+            pushed=false
+
+            while [ $attempt -le $max_attempts ]; do
+              echo "[*] Push attempt $attempt/$max_attempts..."
+
+              if git push origin data; then
+                pushed=true
+                break
+              fi
+
+              echo "[*] Push rejected, fetching + rebasing onto latest data branch..."
+              git fetch origin data
+
+              if ! git rebase origin/data; then
+                echo "::error::Rebase conflict while saving certificate record."
+                git rebase --abort
+                break
+              fi
+
+              sleep $((RANDOM % 5 + 1))
+              attempt=$((attempt + 1))
+            done
+
+            if [ "$pushed" = false ]; then
+              echo "::error::Failed to push certificate record to data branch after $max_attempts attempts."
+              exit 1
+            fi
+          fi

@@ -1,10 +1,7 @@
 import { useState, useEffect } from 'react';
 import { APP_CONFIG } from '../config';
 import { decodeBase64Json } from '../utils/base64';
-import {
-  buildCertificateQuery,
-  enrichCertificateWithVerifiedName,
-} from '../utils/nameSignature';
+import { saveRecentCert } from '../utils/recentCerts';
 
 export const useCertificateData = (certId) => {
   const [certUser, setCertUser] = useState(null);
@@ -28,8 +25,6 @@ export const useCertificateData = (certId) => {
       try {
         const urlParams = new URLSearchParams(window.location.search);
         const isFresh = urlParams.get('fresh') === 'true';
-        const urlName = urlParams.get('name') || '';
-        const urlSig = urlParams.get('sig') || '';
         let data = null;
 
         if (isFresh) {
@@ -39,6 +34,9 @@ export const useCertificateData = (certId) => {
             if (apiResponse.ok) {
               const apiJson = await apiResponse.json();
               data = decodeBase64Json(apiJson.content);
+              if (data && String(data.id) === String(certId)) {
+                window.history.replaceState(null, '', `?id=${certId}`);
+              }
             }
           } catch (e) {
             if (e.name === 'AbortError') return;
@@ -57,19 +55,9 @@ export const useCertificateData = (certId) => {
           }
         }
 
-        const enriched = await enrichCertificateWithVerifiedName(data, urlName, urlSig);
-
-        if (isFresh && String(data.id) === String(certId)) {
-          const cleanQuery = buildCertificateQuery(
-            certId,
-            enriched.verified_name,
-            enriched.name_sig
-          );
-          window.history.replaceState(null, '', cleanQuery);
-        }
-
         if (!controller.signal.aborted) {
-          setCertUser(enriched);
+          saveRecentCert(data);
+          setCertUser(data);
         }
       } catch (e) {
         if (e.name !== 'AbortError') {

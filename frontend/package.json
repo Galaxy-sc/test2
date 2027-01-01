@@ -1,7 +1,6 @@
 {
   "name": "owasp-crt",
   "version": "2.0.0",
-  "homepage": "/test2/",
   "private": true,
   "type": "module",
   "scripts": {
@@ -21,6 +20,6 @@
     "@tailwindcss/vite": "^4.3.3",
     "@vitejs/plugin-react": "^6.1.2",
     "tailwindcss": "^4.3.3",
-    "vite": "^8.3.4"
+    "vite": "^8.4.5"
   }
 }

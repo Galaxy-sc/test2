@@ -10,8 +10,13 @@ export default {
 
     const sanitizeFullName = (name) => {
       if (!name) return null;
-      const sanitized = name.replace(/[^a-zA-Z\s\-]/g, '').replace(/\s+/g, ' ').substring(0, 20).trim();
-      return sanitized || null;
+      const sanitized = name
+        .replace(/[^a-zA-Z\s\-]/g, '')
+        .replace(/\s+/g, ' ')
+        .substring(0, 30)
+        .trim();
+      if (sanitized.length < 2) return null;
+      return sanitized;
     };
 
     const ALLOWED_ORIGIN = "https://crt.owasp.org";
@@ -260,7 +265,8 @@ export default {
       });
 
     } catch (error) {
-      const safeErrorMessage = escapeHTML(error.message || "Unknown error");
+      const rawErrorMessage = String(error?.message || "Unknown error");
+      const safeErrorMessage = escapeHTML(rawErrorMessage);
       const targetOriginJSON = jsonForScript(ALLOWED_ORIGIN);
 
       const html = `
@@ -302,7 +308,7 @@ export default {
             </div>
             <script>
               const targetOrigin = ${targetOriginJSON};
-              const errMsg = ${jsonForScript(safeErrorMessage)};
+              const errMsg = ${jsonForScript(rawErrorMessage)};
               
               if (window.opener) {
                 window.opener.postMessage({ status: 'error', message: errMsg }, targetOrigin);
